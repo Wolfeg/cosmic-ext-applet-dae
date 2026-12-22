@@ -232,23 +232,25 @@ impl DaeClient {
         self.get_json(&["api", "v1", "groups", group_id], &[]).await
     }
 
-    pub async fn get_nodes(&self) -> Result<Vec<NodeItem>, ApiError> {
+    async fn get_paginated<P: DeserializeOwned, T>(
+        &self,
+        segments: &[&str],
+        split: impl Fn(P) -> (Vec<T>, Option<String>),
+    ) -> Result<Vec<T>, ApiError> {
         let mut restarted = false;
         'walk: loop {
             let mut out = Vec::new();
             let mut cursor: Option<String> = None;
             for _ in 0..MAX_PAGES {
-                let page_res: Result<NodesResponse, ApiError> = if let Some(ref c) = cursor {
-                    self.get_json(&["api", "v1", "nodes"], &[("limit", "1000"), ("cursor", c)])
-                        .await
-                } else {
-                    self.get_json(&["api", "v1", "nodes"], &[("limit", "1000")])
-                        .await
+                let page_res = match &cursor {
+                    Some(c) => self.get_json(segments, &[("limit", "1000"), ("cursor", c)]).await,
+                    None => self.get_json(segments, &[("limit", "1000")]).await,
                 };
                 match page_res {
                     Ok(page) => {
-                        out.extend(page.nodes);
-                        match page.next_cursor.filter(|c| !c.is_empty()) {
+                        let (items, next) = split(page);
+                        out.extend(items);
+                        match next.filter(|c| !c.is_empty()) {
                             Some(next) => cursor = Some(next),
                             None => return Ok(out),
                         }
@@ -264,39 +266,18 @@ impl DaeClient {
         }
     }
 
+    pub async fn get_nodes(&self) -> Result<Vec<NodeItem>, ApiError> {
+        self.get_paginated(&["api", "v1", "nodes"], |p: NodesResponse| {
+            (p.nodes, p.next_cursor)
+        })
+        .await
+    }
+
     pub async fn get_providers(&self) -> Result<Vec<ProviderItem>, ApiError> {
-        let mut restarted = false;
-        'walk: loop {
-            let mut out = Vec::new();
-            let mut cursor: Option<String> = None;
-            for _ in 0..MAX_PAGES {
-                let page_res: Result<ProvidersResponse, ApiError> = if let Some(ref c) = cursor {
-                    self.get_json(
-                        &["api", "v1", "providers"],
-                        &[("limit", "1000"), ("cursor", c)],
-                    )
-                    .await
-                } else {
-                    self.get_json(&["api", "v1", "providers"], &[("limit", "1000")])
-                        .await
-                };
-                match page_res {
-                    Ok(page) => {
-                        out.extend(page.providers);
-                        match page.next_cursor.filter(|c| !c.is_empty()) {
-                            Some(next) => cursor = Some(next),
-                            None => return Ok(out),
-                        }
-                    }
-                    Err(ApiError::HttpStatus(410, _)) if !restarted => {
-                        restarted = true;
-                        continue 'walk;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            return Ok(out);
-        }
+        self.get_paginated(&["api", "v1", "providers"], |p: ProvidersResponse| {
+            (p.providers, p.next_cursor)
+        })
+        .await
     }
 
     pub async fn set_group_selection(
@@ -376,16 +357,10 @@ impl DaeClient {
                         }
                     }
                 }
-                Err(ApiError::Unreachable(msg)) => {
+                Err(err) if matches!(&err, ApiError::Unreachable(_) | ApiError::HttpStatus(500.., _)) => {
                     transient_failures = transient_failures.saturating_add(1);
                     if transient_failures >= MAX_TRANSIENT_POLL_RETRIES {
-                        return Err(ApiError::Unreachable(msg));
-                    }
-                }
-                Err(ApiError::HttpStatus(code, body)) if code >= 500 => {
-                    transient_failures = transient_failures.saturating_add(1);
-                    if transient_failures >= MAX_TRANSIENT_POLL_RETRIES {
-                        return Err(ApiError::HttpStatus(code, body));
+                        return Err(err);
                     }
                 }
                 Err(err) => return Err(err),
@@ -459,8 +434,8 @@ impl DaeClient {
         Ok(())
     }
 
-    pub async fn refresh_provider(&self, provider_id: &str) -> Result<(), ApiError> {
-        let url = self.endpoint(&["api", "v1", "providers", provider_id, "refresh"], &[])?;
+    async fn post_operation(&self, segments: &[&str]) -> Result<(), ApiError> {
+        let url = self.endpoint(segments, &[])?;
         let resp = self
             .client()?
             .post(url)
@@ -472,17 +447,14 @@ impl DaeClient {
         self.handle_operation_response(resp).await
     }
 
-    pub async fn reload(&self) -> Result<(), ApiError> {
-        let url = self.endpoint(&["api", "v1", "operations", "reload"], &[])?;
-        let resp = self
-            .client()?
-            .post(url)
-            .header(CONTENT_TYPE, "application/json")
-            .body("{}")
-            .send()
+    pub async fn refresh_provider(&self, provider_id: &str) -> Result<(), ApiError> {
+        self.post_operation(&["api", "v1", "providers", provider_id, "refresh"])
             .await
-            .map_err(|e| ApiError::Unreachable(e.to_string()))?;
-        self.handle_operation_response(resp).await
+    }
+
+    pub async fn reload(&self) -> Result<(), ApiError> {
+        self.post_operation(&["api", "v1", "operations", "reload"])
+            .await
     }
 }
 
@@ -520,21 +492,10 @@ fn format_error_body(body: &str) -> String {
             } else {
                 format!("{msg} ({code})")
             };
-            return truncate_err_body(&formatted);
+            return crate::format::truncate_label(formatted.trim(), 140);
         }
     }
-    truncate_err_body(body)
-}
-
-fn truncate_err_body(body: &str) -> String {
-    let trimmed = body.trim();
-    if trimmed.chars().count() <= 140 {
-        trimmed.to_string()
-    } else {
-        let mut s: String = trimmed.chars().take(139).collect();
-        s.push('…');
-        s
-    }
+    crate::format::truncate_label(body.trim(), 140)
 }
 
 #[cfg(test)]
@@ -578,7 +539,11 @@ mod tests {
         let ver = client.test_connection().await.expect("version");
         assert_ne!(ver.engine.version, "");
         let caps = client.get_capabilities().await.expect("capabilities");
-        assert!(caps.resources.runtime_memory.available || caps.resources.groups.available);
+        assert!(
+            caps.resources.reload.available
+                || caps.resources.logs.available
+                || caps.resources.providers.can_refresh
+        );
         let rt = client.get_runtime().await.expect("runtime");
         assert_ne!(rt.lifecycle.state, "");
         let hist = client.get_traffic_history(300, 30).await.expect("history");

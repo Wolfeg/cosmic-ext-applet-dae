@@ -43,8 +43,8 @@ pub fn view(app: &AppModel) -> Element<'_, Message> {
         match app.config.panel_mode {
             PanelDisplayMode::IconOnly => None,
             PanelDisplayMode::Speed => {
-                if app.connected == Some(true) {
-                    app.runtime.as_ref().map(|rt| {
+                if app.telemetry.connected == Some(true) {
+                    app.telemetry.runtime.as_ref().map(|rt| {
                         format!(
                             "↓{:>4} ↑{:>4}",
                             format_rate_compact(rt.traffic.rates.download_bytes_per_second),

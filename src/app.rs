@@ -46,6 +46,23 @@ pub enum EngineStatus {
     Offline,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum WidgetKind {
+    Traffic,
+    Resources,
+    Groups,
+    Availability,
+    Outbounds,
+    Providers,
+    Notices,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum TimerKind {
+    Poll,
+    Anim,
+}
+
 #[derive(Clone, Default)]
 pub struct ConnectionDraft {
     pub api_url: String,
@@ -63,20 +80,10 @@ impl ConnectionDraft {
     }
 }
 
-pub struct AppModel {
-    pub core: cosmic::Core,
-    pub popup: Option<Id>,
-    pub config: Config,
-    pub config_handler: Option<cosmic_config::Config>,
-    pub view_mode: PopupView,
-    pub connection_draft: ConnectionDraft,
-    pub client: DaeClient,
-
-    pub endpoint_epoch: u64,
-    pub test_epoch: u64,
+#[derive(Default)]
+pub struct Telemetry {
     pub runtime_in_flight: bool,
     pub details_pending: usize,
-
     pub connected: Option<bool>,
     pub version: Option<VersionResponse>,
     pub capabilities: Option<CapabilitiesResponse>,
@@ -91,16 +98,38 @@ pub struct AppModel {
     pub dl_history: VecDeque<u64>,
     pub ul_history: VecDeque<u64>,
     pub notices: VecDeque<NoticeItem>,
-
-    pub poll_tick: u64,
     pub anim_frame: u16,
     pub reloading: bool,
     pub refreshing_providers: HashSet<String>,
     pub pending_provider_refreshes: VecDeque<String>,
     pub refresh_batch_errors: usize,
+    pub banner: Option<(String, bool)>,
+}
+
+#[derive(Clone)]
+pub enum DetailPatch {
+    Memory(Result<RuntimeMemoryResponse, String>),
+    Outbounds(Result<Vec<OutboundStats>, String>),
+    Groups(Result<Vec<GroupSummary>, String>),
+    GroupDetail(String, Result<GroupDetail, String>),
+    Nodes(Result<Vec<NodeItem>, String>),
+    Providers(Result<Vec<ProviderItem>, String>),
+}
+
+pub struct AppModel {
+    pub core: cosmic::Core,
+    pub popup: Option<Id>,
+    pub config: Config,
+    pub config_handler: Option<cosmic_config::Config>,
+    pub view_mode: PopupView,
+    pub connection_draft: ConnectionDraft,
+    pub client: DaeClient,
+    pub endpoint_epoch: u64,
+    pub test_epoch: u64,
+    pub poll_tick: u64,
+    pub telemetry: Telemetry,
     pub testing_connection: bool,
     pub test_result: Option<(String, bool)>,
-    pub banner: Option<(String, bool)>,
 }
 
 #[derive(Clone)]
@@ -116,12 +145,7 @@ pub enum Message {
     CapabilitiesLoaded(u64, Result<CapabilitiesResponse, String>),
     RuntimeLoaded(u64, Result<RuntimeResponse, ApiError>),
     TrafficHistoryLoaded(u64, Result<Vec<(u64, u64)>, String>),
-    MemoryLoaded(u64, Result<RuntimeMemoryResponse, String>),
-    OutboundsLoaded(u64, Result<Vec<OutboundStats>, String>),
-    GroupsLoaded(u64, Result<Vec<GroupSummary>, String>),
-    GroupDetailLoaded(u64, String, Result<GroupDetail, String>),
-    NodesLoaded(u64, Result<Vec<NodeItem>, String>),
-    ProvidersLoaded(u64, Result<Vec<ProviderItem>, String>),
+    DetailLoaded(u64, DetailPatch),
 
     ToggleGroupExpand(String),
     SelectGroupMember {
@@ -148,13 +172,7 @@ pub enum Message {
     DraftPollInterval(u64),
     DraftPanelMode(PanelDisplayMode),
     SelectPanelGroup(String),
-    DraftShowTraffic(bool),
-    DraftShowResources(bool),
-    DraftShowGroups(bool),
-    DraftShowAvailability(bool),
-    DraftShowOutbounds(bool),
-    DraftShowProviders(bool),
-    DraftShowNotices(bool),
+    ToggleWidget(WidgetKind, bool),
     TestConnection,
     TestConnectionResult(u64, Result<VersionResponse, String>),
     SaveSettings,
@@ -175,7 +193,6 @@ impl fmt::Debug for Message {
     }
 }
 
-/// Classifies engine lifecycle and datapath health into a compact status enum.
 #[must_use]
 pub fn classify_engine_status(
     connected: Option<bool>,
@@ -191,11 +208,7 @@ pub fn classify_engine_status(
                     .ebpf
                     .as_ref()
                     .is_some_and(|e| !e.health.is_empty() && e.health != "healthy");
-                if unhealthy {
-                    EngineStatus::Degraded
-                } else {
-                    EngineStatus::Running
-                }
+                if unhealthy { EngineStatus::Degraded } else { EngineStatus::Running }
             }
             "reloading" | "starting" => EngineStatus::Reloading,
             "suspended" => EngineStatus::Suspended,
@@ -219,55 +232,70 @@ fn uses_reload_for_refresh_all(
         && engine_name.is_some_and(|n| n.eq_ignore_ascii_case("dae"))
 }
 
+fn interval_sub(kind: TimerKind, period: Duration) -> Subscription<Message> {
+    Subscription::run_with((kind, period), |(kind, period)| {
+        let kind = *kind;
+        let period = *period;
+        cosmic::iced::stream::channel(
+            4,
+            move |mut tx: futures::channel::mpsc::Sender<Message>| async move {
+                let mut interval = tokio::time::interval(period);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let msg = match kind {
+                        TimerKind::Poll => Message::PollTick,
+                        TimerKind::Anim => Message::AnimTick,
+                    };
+                    if tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            },
+        )
+    })
+}
+
+fn detail_task<T: Send + 'static>(
+    ep: u64,
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+    wrap: impl FnOnce(T) -> DetailPatch + Send + 'static,
+) -> Task<cosmic::Action<Message>> {
+    Task::perform(fut, move |res| cosmic::Action::App(Message::DetailLoaded(ep, wrap(res))))
+}
+
 impl AppModel {
     #[must_use]
     pub fn engine_status(&self) -> EngineStatus {
-        classify_engine_status(self.connected, self.runtime.as_ref())
+        classify_engine_status(self.telemetry.connected, self.telemetry.runtime.as_ref())
     }
 
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.popup.is_some()
             && self.view_mode == PopupView::Dashboard
-            && (self.reloading
+            && (self.telemetry.reloading
                 || self.engine_status() == EngineStatus::Reloading
-                || !self.refreshing_providers.is_empty())
+                || !self.telemetry.refreshing_providers.is_empty())
     }
 
     #[must_use]
     pub fn spin_angle(&self) -> f32 {
-        spin_angle_for_frame(self.anim_frame)
+        spin_angle_for_frame(self.telemetry.anim_frame)
     }
 
     #[must_use]
     pub fn operation_in_flight(&self) -> bool {
-        self.reloading
-            || !self.refreshing_providers.is_empty()
-            || !self.pending_provider_refreshes.is_empty()
-    }
-
-    fn start_next_provider_refresh(&mut self) -> Task<cosmic::Action<Message>> {
-        let Some(pid) = self.pending_provider_refreshes.pop_front() else {
-            return Task::none();
-        };
-        self.refreshing_providers.insert(pid.clone());
-        let c = self.client.clone();
-        let pid_req = pid.clone();
-        let ep = self.endpoint_epoch;
-        Task::perform(
-            async move {
-                c.refresh_provider(&pid_req)
-                    .await
-                    .map_err(|e| e.to_string())
-            },
-            move |r| cosmic::Action::App(Message::ProviderRefreshDone(ep, pid.clone(), r)),
-        )
+        let t = &self.telemetry;
+        t.reloading || !t.refreshing_providers.is_empty() || !t.pending_provider_refreshes.is_empty()
     }
 
     #[must_use]
     pub fn can_reload(&self) -> bool {
-        self.connected == Some(true)
+        self.telemetry.connected == Some(true)
             && self
+                .telemetry
                 .capabilities
                 .as_ref()
                 .is_some_and(|c| c.resources.reload.available)
@@ -275,45 +303,29 @@ impl AppModel {
 
     #[must_use]
     pub fn can_refresh_providers(&self) -> bool {
-        self.capabilities
+        self.telemetry
+            .capabilities
             .as_ref()
             .is_some_and(|c| c.resources.providers.can_refresh)
     }
 
     #[must_use]
     pub fn active_panel_node_summary(&self) -> Option<(String, Option<f64>)> {
+        let t = &self.telemetry;
         let group = if self.config.selected_group_id.is_empty() {
-            self.groups.first()
+            t.groups.first()
         } else {
-            self.groups
+            t.groups
                 .iter()
                 .find(|g| g.id == self.config.selected_group_id)
-                .or_else(|| self.groups.first())
+                .or_else(|| t.groups.first())
         }?;
-        let active_id = self
+        let active_id = t
             .group_details
             .get(&group.id)
-            .and_then(|d| {
-                d.runtime
-                    .selection
-                    .tcp
-                    .as_ref()
-                    .and_then(|s| s.resolved_leaf_node_id.as_deref().or(s.member_id.as_deref()))
-                    .or_else(|| {
-                        d.runtime
-                            .selection
-                            .udp
-                            .as_ref()
-                            .and_then(|s| {
-                                s.resolved_leaf_node_id
-                                    .as_deref()
-                                    .or(s.member_id.as_deref())
-                            })
-                    })
-            })
-            .or(group.selection.tcp_member_id.as_deref())
-            .or(group.selection.udp_member_id.as_deref())?;
-        let node = self.nodes.iter().find(|n| n.id == active_id)?;
+            .and_then(GroupDetail::active_leaf_id)
+            .or_else(|| group.active_member_id())?;
+        let node = t.nodes.iter().find(|n| n.id == active_id)?;
         Some((node.name.clone(), best_node_latency_ms(&node.health)))
     }
 
@@ -332,65 +344,66 @@ impl AppModel {
     }
 
     fn clear_telemetry(&mut self) {
-        self.connected = None;
-        self.version = None;
-        self.capabilities = None;
-        self.runtime = None;
-        self.memory = None;
-        self.outbounds.clear();
-        self.groups.clear();
-        self.group_details.clear();
-        self.expanded_group_id = None;
-        self.nodes.clear();
-        self.providers.clear();
-        self.dl_history.clear();
-        self.ul_history.clear();
-        self.notices.clear();
-        self.banner = None;
-        self.anim_frame = 0;
-        self.reloading = false;
-        self.refreshing_providers.clear();
-        self.pending_provider_refreshes.clear();
-        self.refresh_batch_errors = 0;
-        self.runtime_in_flight = false;
-        self.details_pending = 0;
+        self.telemetry = Telemetry::default();
     }
 
     fn push_notice(&mut self, item: NoticeItem) {
-        if self.notices.len() >= MAX_NOTICES {
-            self.notices.pop_front();
+        if self.telemetry.notices.len() >= MAX_NOTICES {
+            self.telemetry.notices.pop_front();
         }
-        self.notices.push_back(item);
+        self.telemetry.notices.push_back(item);
     }
 
     fn push_rate_sample(&mut self, dl: u64, ul: u64) {
-        if self.dl_history.len() >= MAX_SPARKLINE_POINTS {
-            self.dl_history.pop_front();
+        if self.telemetry.dl_history.len() >= MAX_SPARKLINE_POINTS {
+            self.telemetry.dl_history.pop_front();
         }
-        if self.ul_history.len() >= MAX_SPARKLINE_POINTS {
-            self.ul_history.pop_front();
+        if self.telemetry.ul_history.len() >= MAX_SPARKLINE_POINTS {
+            self.telemetry.ul_history.pop_front();
         }
-        self.dl_history.push_back(dl);
-        self.ul_history.push_back(ul);
+        self.telemetry.dl_history.push_back(dl);
+        self.telemetry.ul_history.push_back(ul);
+    }
+
+    fn start_next_provider_refresh(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(pid) = self.telemetry.pending_provider_refreshes.pop_front() else {
+            return Task::none();
+        };
+        self.telemetry.refreshing_providers.insert(pid.clone());
+        let (c, pid_req, ep) = (self.client.clone(), pid.clone(), self.endpoint_epoch);
+        Task::perform(
+            async move { c.refresh_provider(&pid_req).await.map_err(|e| e.to_string()) },
+            move |r| cosmic::Action::App(Message::ProviderRefreshDone(ep, pid.clone(), r)),
+        )
     }
 
     fn task_runtime(&mut self) -> Task<cosmic::Action<Message>> {
-        if self.runtime_in_flight {
+        if self.telemetry.runtime_in_flight {
             return Task::none();
         }
-        self.runtime_in_flight = true;
-        let client = self.client.clone();
-        let ep = self.endpoint_epoch;
+        self.telemetry.runtime_in_flight = true;
+        let (c, ep) = (self.client.clone(), self.endpoint_epoch);
         Task::perform(
-            async move { client.get_runtime().await },
+            async move { c.get_runtime().await },
             move |r| cosmic::Action::App(Message::RuntimeLoaded(ep, r)),
+        )
+    }
+
+    fn task_group_detail(&self, group_id: String) -> Task<cosmic::Action<Message>> {
+        let (c, ep) = (self.client.clone(), self.endpoint_epoch);
+        detail_task(
+            ep,
+            async move {
+                let res = c.get_group_detail(&group_id).await.map_err(|e| e.to_string());
+                (group_id, res)
+            },
+            |(id, res)| DetailPatch::GroupDetail(id, res),
         )
     }
 
     fn task_initial_popup_load(&mut self) -> Task<cosmic::Action<Message>> {
         let ep = self.endpoint_epoch;
-        let c1 = self.client.clone();
-        let c2 = self.client.clone();
+        let (c1, c2) = (self.client.clone(), self.client.clone());
         let mut tasks = vec![
             self.task_runtime(),
             Task::perform(
@@ -403,7 +416,7 @@ impl AppModel {
             ),
         ];
 
-        if self.config.show_traffic && self.dl_history.is_empty() {
+        if self.config.show_traffic && self.telemetry.dl_history.is_empty() {
             let c = self.client.clone();
             #[allow(clippy::cast_possible_truncation)]
             let window = (self.config.clamped_poll_interval() as u32)
@@ -431,78 +444,62 @@ impl AppModel {
         Task::batch(tasks)
     }
 
-    fn finish_detail(&mut self) {
-        self.details_pending = self.details_pending.saturating_sub(1);
-    }
-
     fn task_poll_details(&mut self) -> Task<cosmic::Action<Message>> {
-        if self.details_pending > 0 {
+        if self.telemetry.details_pending > 0 {
             return Task::none();
         }
         let ep = self.endpoint_epoch;
+        let c = &self.client;
+        let cfg = &self.config;
+        let active_node = cfg.panel_mode == PanelDisplayMode::ActiveNode;
         let mut tasks = Vec::new();
 
-        if self.config.show_resources {
-            let c = self.client.clone();
-            tasks.push(Task::perform(
-                async move { c.get_memory().await.map_err(|e| e.to_string()) },
-                move |r| cosmic::Action::App(Message::MemoryLoaded(ep, r)),
+        if cfg.show_resources {
+            let cl = c.clone();
+            tasks.push(detail_task(
+                ep,
+                async move { cl.get_memory().await.map_err(|e| e.to_string()) },
+                DetailPatch::Memory,
             ));
         }
-        if self.config.show_outbounds {
-            let c = self.client.clone();
-            tasks.push(Task::perform(
-                async move {
-                    c.get_outbounds()
-                        .await
-                        .map(|r| r.outbounds)
-                        .map_err(|e| e.to_string())
-                },
-                move |r| cosmic::Action::App(Message::OutboundsLoaded(ep, r)),
+        if cfg.show_outbounds {
+            let cl = c.clone();
+            tasks.push(detail_task(
+                ep,
+                async move { cl.get_outbounds().await.map(|r| r.outbounds).map_err(|e| e.to_string()) },
+                DetailPatch::Outbounds,
             ));
         }
-        if self.config.show_groups || self.config.panel_mode == PanelDisplayMode::ActiveNode {
-            let c = self.client.clone();
-            tasks.push(Task::perform(
-                async move { c.get_groups().await.map_err(|e| e.to_string()) },
-                move |r| cosmic::Action::App(Message::GroupsLoaded(ep, r)),
+        if cfg.show_groups || active_node {
+            let cl = c.clone();
+            tasks.push(detail_task(
+                ep,
+                async move { cl.get_groups().await.map_err(|e| e.to_string()) },
+                DetailPatch::Groups,
             ));
         }
-        if self.config.show_groups
-            || self.config.show_availability
-            || self.config.panel_mode == PanelDisplayMode::ActiveNode
-        {
-            let c = self.client.clone();
-            tasks.push(Task::perform(
-                async move { c.get_nodes().await.map_err(|e| e.to_string()) },
-                move |r| cosmic::Action::App(Message::NodesLoaded(ep, r)),
+        if cfg.show_groups || cfg.show_availability || active_node {
+            let cl = c.clone();
+            tasks.push(detail_task(
+                ep,
+                async move { cl.get_nodes().await.map_err(|e| e.to_string()) },
+                DetailPatch::Nodes,
             ));
         }
-        if self.config.show_providers {
-            let c = self.client.clone();
-            tasks.push(Task::perform(
-                async move { c.get_providers().await.map_err(|e| e.to_string()) },
-                move |r| cosmic::Action::App(Message::ProvidersLoaded(ep, r)),
+        if cfg.show_providers {
+            let cl = c.clone();
+            tasks.push(detail_task(
+                ep,
+                async move { cl.get_providers().await.map_err(|e| e.to_string()) },
+                DetailPatch::Providers,
             ));
         }
-        if let Some(gid) = self.expanded_group_id.clone() {
+        if let Some(gid) = self.telemetry.expanded_group_id.clone() {
             tasks.push(self.task_group_detail(gid));
         }
 
-        self.details_pending = tasks.len();
+        self.telemetry.details_pending = tasks.len();
         Task::batch(tasks)
-    }
-
-    fn task_group_detail(&self, group_id: String) -> Task<cosmic::Action<Message>> {
-        let c = self.client.clone();
-        let ep = self.endpoint_epoch;
-        Task::perform(
-            async move {
-                let res = c.get_group_detail(&group_id).await.map_err(|e| e.to_string());
-                (group_id, res)
-            },
-            move |(id, res)| cosmic::Action::App(Message::GroupDetailLoaded(ep, id, res)),
-        )
     }
 }
 
@@ -529,14 +526,11 @@ impl cosmic::Application for AppModel {
         let config = config_handler
             .as_ref()
             .map_or_else(Config::default, |ctx| match Config::get_entry(ctx) {
-                Ok(c) => c,
-                Err((_errs, c)) => c,
+                Ok(c) | Err((_, c)) => c,
             });
-
         let tok = config.effective_token();
         let client = DaeClient::new(&config.normalized_api_url(), tok.as_deref());
         let connection_draft = ConnectionDraft::from_config(&config);
-
         let mut app = Self {
             core,
             popup: None,
@@ -547,33 +541,11 @@ impl cosmic::Application for AppModel {
             client,
             endpoint_epoch: 0,
             test_epoch: 0,
-            runtime_in_flight: false,
-            details_pending: 0,
-            connected: None,
-            version: None,
-            capabilities: None,
-            runtime: None,
-            memory: None,
-            outbounds: Vec::new(),
-            groups: Vec::new(),
-            group_details: HashMap::new(),
-            expanded_group_id: None,
-            nodes: Vec::new(),
-            providers: Vec::new(),
-            dl_history: VecDeque::new(),
-            ul_history: VecDeque::new(),
-            notices: VecDeque::new(),
             poll_tick: 0,
-            anim_frame: 0,
-            reloading: false,
-            refreshing_providers: HashSet::new(),
-            pending_provider_refreshes: VecDeque::new(),
-            refresh_batch_errors: 0,
+            telemetry: Telemetry::default(),
             testing_connection: false,
             test_result: None,
-            banner: None,
         };
-
         let init_task = app.task_initial_popup_load();
         (app, init_task)
     }
@@ -605,77 +577,43 @@ impl cosmic::Application for AppModel {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        let poll_secs = self.config.clamped_poll_interval();
         let mut subs = vec![
             self.core()
                 .watch_config::<Config>(Self::APP_ID)
                 .map(|update| Message::UpdateConfig(update.config)),
-            Subscription::run_with(poll_secs, |secs| {
-                let secs = *secs;
-                cosmic::iced::stream::channel(
-                    4,
-                    move |mut tx: futures::channel::mpsc::Sender<Message>| async move {
-                        let mut interval = tokio::time::interval(Duration::from_secs(secs));
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        interval.tick().await;
-                        loop {
-                            interval.tick().await;
-                            if tx.send(Message::PollTick).await.is_err() {
-                                break;
-                            }
-                        }
-                    },
-                )
-            }),
+            interval_sub(TimerKind::Poll, Duration::from_secs(self.config.clamped_poll_interval())),
         ];
 
         let logs_available = self
+            .telemetry
             .capabilities
             .as_ref()
             .is_none_or(|c| c.resources.logs.available);
         if self.config.show_notices && logs_available {
-            let api_url = self.config.normalized_api_url();
-            let token = self.config.effective_token();
-            let ep = self.endpoint_epoch;
-            subs.push(Subscription::run_with(
-                (api_url, token, ep),
-                |(url, tok, ep)| {
-                    let url = url.clone();
-                    let tok = tok.clone();
-                    let ep = *ep;
-                    cosmic::iced::stream::channel(
-                        32,
-                        move |tx: futures::channel::mpsc::Sender<Message>| async move {
-                            stream_warn_logs(url, tok, move |notice| {
-                                let mut tx = tx.clone();
-                                async move {
-                                    let _ = tx.send(Message::SseNotice(ep, notice)).await;
-                                }
-                            })
-                            .await;
-                        },
-                    )
-                },
-            ));
-        }
-
-        if self.is_animating() {
-            subs.push(Subscription::run_with("anim-spinner", |_| {
+            let key = (
+                self.config.normalized_api_url(),
+                self.config.effective_token(),
+                self.endpoint_epoch,
+            );
+            subs.push(Subscription::run_with(key, |(url, tok, ep)| {
+                let (url, tok, ep) = (url.clone(), tok.clone(), *ep);
                 cosmic::iced::stream::channel(
-                    2,
-                    |mut tx: futures::channel::mpsc::Sender<Message>| async move {
-                        let mut interval = tokio::time::interval(Duration::from_millis(ANIM_TICK_MS));
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        interval.tick().await;
-                        loop {
-                            interval.tick().await;
-                            if tx.send(Message::AnimTick).await.is_err() {
-                                break;
+                    32,
+                    move |tx: futures::channel::mpsc::Sender<Message>| async move {
+                        stream_warn_logs(url, tok, move |notice| {
+                            let mut tx = tx.clone();
+                            async move {
+                                let _ = tx.send(Message::SseNotice(ep, notice)).await;
                             }
-                        }
+                        })
+                        .await;
                     },
                 )
             }));
+        }
+
+        if self.is_animating() {
+            subs.push(interval_sub(TimerKind::Anim, Duration::from_millis(ANIM_TICK_MS)));
         }
 
         Subscription::batch(subs)
@@ -695,16 +633,14 @@ impl cosmic::Application for AppModel {
                 let new_id = Id::unique();
                 self.popup.replace(new_id);
                 self.view_mode = PopupView::Dashboard;
-                let mut popup_settings =
-                    self.core
-                        .applet
-                        .get_popup_settings(main_id, new_id, None, None, None);
-                popup_settings.positioner.size_limits = Limits::NONE
+                let mut settings =
+                    self.core.applet.get_popup_settings(main_id, new_id, None, None, None);
+                settings.positioner.size_limits = Limits::NONE
                     .min_width(POPUP_WIDTH)
                     .max_width(POPUP_WIDTH)
                     .min_height(POPUP_MIN_HEIGHT)
                     .max_height(POPUP_MAX_HEIGHT);
-                return Task::batch(vec![get_popup(popup_settings), self.task_initial_popup_load()]);
+                return Task::batch(vec![get_popup(settings), self.task_initial_popup_load()]);
             }
             Message::PopupClosed(id) => {
                 if self.popup.as_ref() == Some(&id) {
@@ -728,48 +664,49 @@ impl cosmic::Application for AppModel {
             Message::PollTick => {
                 self.poll_tick = self.poll_tick.wrapping_add(1);
                 let mut tasks = vec![self.task_runtime()];
-                let popup_open = self.popup.is_some();
-                if popup_open {
+                if self.popup.is_some() {
                     if self.poll_tick.is_multiple_of(3) {
                         tasks.push(self.task_poll_details());
                     }
                 } else if self.config.panel_mode == PanelDisplayMode::ActiveNode
                     && self.poll_tick.is_multiple_of(3)
-                    && self.details_pending == 0
+                    && self.telemetry.details_pending == 0
                 {
-                    let ep = self.endpoint_epoch;
-                    let c1 = self.client.clone();
-                    let c2 = self.client.clone();
-                    self.details_pending = 2;
-                    tasks.push(Task::perform(
+                    let (ep, c1, c2) = (self.endpoint_epoch, self.client.clone(), self.client.clone());
+                    self.telemetry.details_pending = 2;
+                    tasks.push(detail_task(
+                        ep,
                         async move { c1.get_groups().await.map_err(|e| e.to_string()) },
-                        move |r| cosmic::Action::App(Message::GroupsLoaded(ep, r)),
+                        DetailPatch::Groups,
                     ));
-                    tasks.push(Task::perform(
+                    tasks.push(detail_task(
+                        ep,
                         async move { c2.get_nodes().await.map_err(|e| e.to_string()) },
-                        move |r| cosmic::Action::App(Message::NodesLoaded(ep, r)),
+                        DetailPatch::Nodes,
                     ));
                 }
                 return Task::batch(tasks);
             }
             Message::AnimTick => {
-                self.anim_frame = (self.anim_frame + 1) % ANIM_STEPS_PER_REV;
+                self.telemetry.anim_frame = (self.telemetry.anim_frame + 1) % ANIM_STEPS_PER_REV;
             }
             Message::SseNotice(ep, notice) if ep == self.endpoint_epoch => self.push_notice(notice),
-            Message::VersionLoaded(ep, Ok(v)) if ep == self.endpoint_epoch => self.version = Some(v),
+            Message::VersionLoaded(ep, Ok(v)) if ep == self.endpoint_epoch => {
+                self.telemetry.version = Some(v);
+            }
             Message::CapabilitiesLoaded(ep, Ok(c)) if ep == self.endpoint_epoch => {
-                self.capabilities = Some(c);
+                self.telemetry.capabilities = Some(c);
             }
             Message::RuntimeLoaded(ep, res) if ep == self.endpoint_epoch => {
-                self.runtime_in_flight = false;
+                self.telemetry.runtime_in_flight = false;
                 match res {
                     Ok(rt) => {
-                        self.connected = Some(true);
+                        self.telemetry.connected = Some(true);
                         self.push_rate_sample(
                             rt.traffic.rates.download_bytes_per_second,
                             rt.traffic.rates.upload_bytes_per_second,
                         );
-                        self.runtime = Some(rt);
+                        self.telemetry.runtime = Some(rt);
                     }
                     Err(ApiError::Decode(msg)) => {
                         self.push_notice(NoticeItem::local_error(format!(
@@ -777,141 +714,93 @@ impl cosmic::Application for AppModel {
                         )));
                     }
                     Err(err) => {
-                        if self.connected != Some(false) {
+                        if self.telemetry.connected != Some(false) {
                             self.push_notice(NoticeItem::local_error(err.to_string()));
                         }
-                        self.connected = Some(false);
+                        self.telemetry.connected = Some(false);
                     }
                 }
             }
             Message::TrafficHistoryLoaded(ep, Ok(samples))
-                if ep == self.endpoint_epoch && !samples.is_empty() && self.dl_history.is_empty() =>
+                if ep == self.endpoint_epoch
+                    && !samples.is_empty()
+                    && self.telemetry.dl_history.is_empty() =>
             {
                 for (dl, ul) in samples.into_iter().rev().take(MAX_SPARKLINE_POINTS).rev() {
-                    self.dl_history.push_back(dl);
-                    self.ul_history.push_back(ul);
+                    self.telemetry.dl_history.push_back(dl);
+                    self.telemetry.ul_history.push_back(ul);
                 }
             }
-            Message::MemoryLoaded(ep, res) if ep == self.endpoint_epoch => {
-                self.finish_detail();
-                if let Ok(m) = res {
-                    self.memory = Some(m);
-                }
-            }
-            Message::OutboundsLoaded(ep, res) if ep == self.endpoint_epoch => {
-                self.finish_detail();
-                if let Ok(list) = res {
-                    self.outbounds = list;
-                }
-            }
-            Message::GroupsLoaded(ep, res) if ep == self.endpoint_epoch => {
-                self.finish_detail();
-                if let Ok(list) = res {
-                    self.groups = list;
-                }
-            }
-            Message::GroupDetailLoaded(ep, id, res) if ep == self.endpoint_epoch => {
-                self.finish_detail();
-                match res {
-                    Ok(detail) => {
-                        self.group_details.insert(id, detail);
+            Message::DetailLoaded(ep, patch) if ep == self.endpoint_epoch => {
+                self.telemetry.details_pending = self.telemetry.details_pending.saturating_sub(1);
+                match patch {
+                    DetailPatch::Memory(Ok(m)) => self.telemetry.memory = Some(m),
+                    DetailPatch::Outbounds(Ok(list)) => self.telemetry.outbounds = list,
+                    DetailPatch::Groups(Ok(list)) => self.telemetry.groups = list,
+                    DetailPatch::GroupDetail(id, Ok(d)) => {
+                        self.telemetry.group_details.insert(id, d);
                     }
-                    Err(err) => self.push_notice(NoticeItem::local_error(err)),
-                }
-            }
-            Message::NodesLoaded(ep, res) if ep == self.endpoint_epoch => {
-                self.finish_detail();
-                if let Ok(list) = res {
-                    self.nodes = list;
-                }
-            }
-            Message::ProvidersLoaded(ep, res) if ep == self.endpoint_epoch => {
-                self.finish_detail();
-                if let Ok(list) = res {
-                    self.providers = list;
+                    DetailPatch::GroupDetail(_, Err(err)) => {
+                        self.push_notice(NoticeItem::local_error(err));
+                    }
+                    DetailPatch::Nodes(Ok(list)) => self.telemetry.nodes = list,
+                    DetailPatch::Providers(Ok(list)) => self.telemetry.providers = list,
+                    _ => {}
                 }
             }
             Message::ToggleGroupExpand(gid) => {
-                if self.expanded_group_id.as_deref() == Some(gid.as_str()) {
-                    self.expanded_group_id = None;
+                if self.telemetry.expanded_group_id.as_deref() == Some(gid.as_str()) {
+                    self.telemetry.expanded_group_id = None;
                 } else {
-                    self.expanded_group_id = Some(gid.clone());
-                    self.details_pending = self.details_pending.saturating_add(1);
+                    self.telemetry.expanded_group_id = Some(gid.clone());
+                    self.telemetry.details_pending = self.telemetry.details_pending.saturating_add(1);
                     return self.task_group_detail(gid);
                 }
             }
-            Message::SelectGroupMember {
-                group_id,
-                member_id,
-            } => {
-                let c = self.client.clone();
-                let gid = group_id.clone();
-                let ep = self.endpoint_epoch;
+            Message::SelectGroupMember { group_id, member_id } => {
+                let (c, gid, ep) = (self.client.clone(), group_id.clone(), self.endpoint_epoch);
                 return Task::perform(
                     async move {
                         c.set_group_selection(&gid, &member_id, "both")
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    move |r| {
-                        cosmic::Action::App(Message::GroupActionDone(ep, group_id.clone(), true, r))
-                    },
+                    move |r| cosmic::Action::App(Message::GroupActionDone(ep, group_id.clone(), true, r)),
                 );
             }
             Message::ClearGroupSelection(group_id) => {
-                let c = self.client.clone();
-                let gid = group_id.clone();
-                let ep = self.endpoint_epoch;
+                let (c, gid, ep) = (self.client.clone(), group_id.clone(), self.endpoint_epoch);
                 return Task::perform(
                     async move {
                         c.clear_group_selection(&gid, "both")
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    move |r| {
-                        cosmic::Action::App(Message::GroupActionDone(
-                            ep,
-                            group_id.clone(),
-                            false,
-                            r,
-                        ))
-                    },
+                    move |r| cosmic::Action::App(Message::GroupActionDone(ep, group_id.clone(), false, r)),
                 );
             }
-            Message::GroupActionDone(ep, gid, pinned, res) if ep == self.endpoint_epoch => {
-                match res {
-                    Ok(()) => {
-                        let msg = if pinned {
-                            fl!("action-pin-ok")
-                        } else {
-                            fl!("action-unpin-ok")
-                        };
-                        self.banner = Some((msg, false));
-                        return Task::batch(vec![
-                            self.task_poll_details(),
-                            self.task_group_detail(gid),
-                        ]);
-                    }
-                    Err(err) => {
-                        self.banner = Some((err.clone(), true));
-                        self.push_notice(NoticeItem::local_error(err));
-                    }
+            Message::GroupActionDone(ep, gid, pinned, res) if ep == self.endpoint_epoch => match res {
+                Ok(()) => {
+                    self.telemetry.banner = Some((
+                        if pinned { fl!("action-pin-ok") } else { fl!("action-unpin-ok") },
+                        false,
+                    ));
+                    return Task::batch(vec![self.task_poll_details(), self.task_group_detail(gid)]);
                 }
-            }
-            Message::RefreshProvider(pid) => {
-                if self.operation_in_flight() {
-                    return Task::none();
+                Err(err) => {
+                    self.telemetry.banner = Some((err.clone(), true));
+                    self.push_notice(NoticeItem::local_error(err));
                 }
-                self.anim_frame = 0;
-                self.refresh_batch_errors = 0;
-                self.pending_provider_refreshes.push_back(pid);
+            },
+            Message::RefreshProvider(pid) if !self.operation_in_flight() => {
+                self.telemetry.anim_frame = 0;
+                self.telemetry.refresh_batch_errors = 0;
+                self.telemetry.pending_provider_refreshes.push_back(pid);
                 return self.start_next_provider_refresh();
             }
-            Message::RefreshAllProviders => {
-                if self.operation_in_flight() {
-                    return Task::none();
-                }
+            Message::RefreshAllProviders if !self.operation_in_flight() => {
                 let ids: Vec<String> = self
+                    .telemetry
                     .providers
                     .iter()
                     .filter(|p| p.kind == "subscription")
@@ -920,92 +809,88 @@ impl cosmic::Application for AppModel {
                 if ids.is_empty() {
                     return Task::none();
                 }
-                self.anim_frame = 0;
-                self.refresh_batch_errors = 0;
-                let engine_name = self.version.as_ref().map(|v| v.engine.name.as_str());
+                self.telemetry.anim_frame = 0;
+                self.telemetry.refresh_batch_errors = 0;
+                let engine_name = self.telemetry.version.as_ref().map(|v| v.engine.name.as_str());
                 if uses_reload_for_refresh_all(self.can_reload(), engine_name, ids.len()) {
-                    self.reloading = true;
-                    self.refreshing_providers.extend(ids);
-                    let c = self.client.clone();
-                    let ep = self.endpoint_epoch;
+                    self.telemetry.reloading = true;
+                    self.telemetry.refreshing_providers.extend(ids);
+                    let (c, ep) = (self.client.clone(), self.endpoint_epoch);
                     return Task::perform(
                         async move { c.reload().await.map_err(|e| e.to_string()) },
                         move |r| cosmic::Action::App(Message::RefreshAllReloadDone(ep, r)),
                     );
                 }
-                self.pending_provider_refreshes.extend(ids);
+                self.telemetry.pending_provider_refreshes.extend(ids);
                 return self.start_next_provider_refresh();
             }
-            Message::RefreshAllReloadDone(ep, res) if ep == self.endpoint_epoch => {
-                self.reloading = false;
-                self.refreshing_providers.clear();
-                if !self.is_animating() {
-                    self.anim_frame = 0;
-                }
-                match res {
-                    Ok(()) => {
-                        self.group_details.clear();
-                        self.banner = Some((fl!("action-refresh-ok"), false));
-                        return self.task_initial_popup_load();
-                    }
-                    Err(err) => {
-                        self.banner = Some((err.clone(), true));
-                        self.push_notice(NoticeItem::local_error(err));
-                        return self.task_poll_details();
-                    }
-                }
-            }
             Message::ProviderRefreshDone(ep, pid, res) if ep == self.endpoint_epoch => {
-                self.refreshing_providers.remove(&pid);
+                self.telemetry.refreshing_providers.remove(&pid);
                 if !self.is_animating() {
-                    self.anim_frame = 0;
+                    self.telemetry.anim_frame = 0;
                 }
                 match res {
                     Ok(()) => {
-                        if self.pending_provider_refreshes.is_empty()
-                            && self.refresh_batch_errors == 0
+                        if self.telemetry.pending_provider_refreshes.is_empty()
+                            && self.telemetry.refresh_batch_errors == 0
                         {
-                            self.banner = Some((fl!("action-refresh-ok"), false));
+                            self.telemetry.banner = Some((fl!("action-refresh-ok"), false));
                         }
                     }
                     Err(err) => {
-                        self.refresh_batch_errors = self.refresh_batch_errors.saturating_add(1);
-                        self.banner = Some((err.clone(), true));
+                        self.telemetry.refresh_batch_errors =
+                            self.telemetry.refresh_batch_errors.saturating_add(1);
+                        self.telemetry.banner = Some((err.clone(), true));
                         self.push_notice(NoticeItem::local_error(err));
                     }
                 }
                 let mut tasks = vec![self.task_poll_details()];
-                if !self.pending_provider_refreshes.is_empty() {
+                if !self.telemetry.pending_provider_refreshes.is_empty() {
                     tasks.push(self.start_next_provider_refresh());
                 }
                 return Task::batch(tasks);
             }
-            Message::ReloadEngine => {
-                if self.operation_in_flight() {
-                    return Task::none();
+            Message::RefreshAllReloadDone(ep, res) if ep == self.endpoint_epoch => {
+                self.telemetry.reloading = false;
+                self.telemetry.refreshing_providers.clear();
+                if !self.is_animating() {
+                    self.telemetry.anim_frame = 0;
                 }
-                self.anim_frame = 0;
-                self.reloading = true;
-                let c = self.client.clone();
-                let ep = self.endpoint_epoch;
+                return match res {
+                    Ok(()) => {
+                        self.telemetry.group_details.clear();
+                        self.telemetry.banner = Some((fl!("action-refresh-ok"), false));
+                        self.task_initial_popup_load()
+                    }
+                    Err(err) => {
+                        self.telemetry.banner = Some((err.clone(), true));
+                        self.push_notice(NoticeItem::local_error(err));
+                        self.task_poll_details()
+                    }
+                };
+            }
+            Message::ReloadEngine if !self.operation_in_flight() => {
+                self.telemetry.anim_frame = 0;
+                self.telemetry.reloading = true;
+                let (c, ep) = (self.client.clone(), self.endpoint_epoch);
                 return Task::perform(
                     async move { c.reload().await.map_err(|e| e.to_string()) },
                     move |r| cosmic::Action::App(Message::ReloadDone(ep, r)),
                 );
             }
             Message::ReloadDone(ep, res) if ep == self.endpoint_epoch => {
-                self.reloading = false;
+                self.telemetry.reloading = false;
                 if !self.is_animating() {
-                    self.anim_frame = 0;
+                    self.telemetry.anim_frame = 0;
                 }
                 match res {
                     Ok(()) => {
-                        self.group_details.clear();
-                        self.banner = Some((fl!("action-reload-ok"), false));
+                        self.telemetry.group_details.clear();
+                        self.telemetry.banner = Some((fl!("action-reload-ok"), false));
                         return self.task_initial_popup_load();
                     }
                     Err(err) => {
-                        self.banner = Some((err.clone(), true));
+                        self.telemetry.banner = Some((err.clone(), true));
                         self.push_notice(NoticeItem::local_error(err));
                     }
                 }
@@ -1013,16 +898,16 @@ impl cosmic::Application for AppModel {
             Message::OpenWebUi => match self.config.validated_web_ui_url() {
                 Ok(url) => {
                     if let Err(err) = open::that_detached(&url) {
-                        self.banner = Some((err.to_string(), true));
+                        self.telemetry.banner = Some((err.to_string(), true));
                     }
                 }
                 Err(err) => {
-                    self.banner = Some((err.clone(), true));
+                    self.telemetry.banner = Some((err.clone(), true));
                     self.push_notice(NoticeItem::local_error(err));
                 }
             },
-            Message::ClearNotices => self.notices.clear(),
-            Message::DismissBanner => self.banner = None,
+            Message::ClearNotices => self.telemetry.notices.clear(),
+            Message::DismissBanner => self.telemetry.banner = None,
             Message::OpenSettings => {
                 self.connection_draft = ConnectionDraft::from_config(&self.config);
                 self.testing_connection = false;
@@ -1049,51 +934,26 @@ impl cosmic::Application for AppModel {
                 self.config.selected_group_id = gid;
                 self.persist_config();
             }
-            Message::DraftShowTraffic(v) => {
-                self.config.show_traffic = v;
-                self.persist_config();
-                if v && self.dl_history.is_empty() {
-                    return self.task_initial_popup_load();
+            Message::ToggleWidget(kind, v) => {
+                let c = &mut self.config;
+                match kind {
+                    WidgetKind::Traffic => c.show_traffic = v,
+                    WidgetKind::Resources => c.show_resources = v,
+                    WidgetKind::Groups => c.show_groups = v,
+                    WidgetKind::Availability => c.show_availability = v,
+                    WidgetKind::Outbounds => c.show_outbounds = v,
+                    WidgetKind::Providers => c.show_providers = v,
+                    WidgetKind::Notices => c.show_notices = v,
                 }
-            }
-            Message::DraftShowResources(v) => {
-                self.config.show_resources = v;
                 self.persist_config();
                 if v {
-                    return self.task_poll_details();
+                    if kind == WidgetKind::Traffic && self.telemetry.dl_history.is_empty() {
+                        return self.task_initial_popup_load();
+                    }
+                    if !matches!(kind, WidgetKind::Traffic | WidgetKind::Notices) {
+                        return self.task_poll_details();
+                    }
                 }
-            }
-            Message::DraftShowGroups(v) => {
-                self.config.show_groups = v;
-                self.persist_config();
-                if v {
-                    return self.task_poll_details();
-                }
-            }
-            Message::DraftShowAvailability(v) => {
-                self.config.show_availability = v;
-                self.persist_config();
-                if v {
-                    return self.task_poll_details();
-                }
-            }
-            Message::DraftShowOutbounds(v) => {
-                self.config.show_outbounds = v;
-                self.persist_config();
-                if v {
-                    return self.task_poll_details();
-                }
-            }
-            Message::DraftShowProviders(v) => {
-                self.config.show_providers = v;
-                self.persist_config();
-                if v {
-                    return self.task_poll_details();
-                }
-            }
-            Message::DraftShowNotices(v) => {
-                self.config.show_notices = v;
-                self.persist_config();
             }
             Message::TestConnection => {
                 self.testing_connection = true;
@@ -1135,16 +995,14 @@ impl cosmic::Application for AppModel {
                 let api_url = self.connection_draft.api_url.trim().to_string();
                 let api_token = self.connection_draft.api_token.trim().to_string();
                 let web_ui_url = self.connection_draft.web_ui_url.trim().to_string();
-                if !api_url.is_empty() && validate_http_url(&api_url).is_err() {
+                if (!api_url.is_empty() && validate_http_url(&api_url).is_err())
+                    || (!web_ui_url.is_empty() && validate_http_url(&web_ui_url).is_err())
+                {
                     self.test_result = Some((fl!("settings-invalid-url"), false));
                     return Task::none();
                 }
-                if !web_ui_url.is_empty() && validate_http_url(&web_ui_url).is_err() {
-                    self.test_result = Some((fl!("settings-invalid-url"), false));
-                    return Task::none();
-                }
-                let prev_url = self.config.normalized_api_url();
-                let prev_tok = self.config.effective_token();
+                let (prev_url, prev_tok) =
+                    (self.config.normalized_api_url(), self.config.effective_token());
                 self.config.api_url = api_url;
                 self.config.api_token = api_token;
                 self.config.web_ui_url = web_ui_url;
@@ -1157,7 +1015,7 @@ impl cosmic::Application for AppModel {
                 }
                 self.rebuild_client();
                 self.view_mode = PopupView::Dashboard;
-                self.banner = Some((fl!("settings-saved"), false));
+                self.telemetry.banner = Some((fl!("settings-saved"), false));
                 return self.task_initial_popup_load();
             }
             _ => {}
@@ -1182,11 +1040,8 @@ mod tests {
                 uptime_seconds: 100,
             },
             datapath: DatapathInfo {
-                kind: "ebpf".to_string(),
-                state: "active".to_string(),
                 ebpf: ebpf_health.map(|h| EbpfInfo {
                     health: h.to_string(),
-                    last_error: None,
                 }),
             },
             ..Default::default()
