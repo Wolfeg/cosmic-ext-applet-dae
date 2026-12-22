@@ -2,6 +2,12 @@
 
 Native COSMIC panel applet for monitoring and controlling [`dae`](https://github.com/daeuniverse/dae) (2.1+) and compatible engines (`honk`) over the `daeuniverse/native` v1 HTTP API.
 
+## Screenshots
+
+| Dashboard | Policy Groups | Settings |
+| :---: | :---: | :---: |
+| ![Dashboard](resources/screenshots/dashboard.jpg) | ![Policy Groups](resources/screenshots/groups.jpg) | ![Settings](resources/screenshots/settings.jpg) |
+
 ## Credits & License
 
 Licensed under `GPL-3.0-only`. See [LICENSE](LICENSE).
@@ -45,7 +51,7 @@ Add **dae Monitor** via COSMIC Settings → Desktop → Panel → Applets.
 ## Packaging
 
 - AUR template: [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) (run `updpkgsums` after tagging a release)
-- Flatpak / COSMIC Store manifest: [packaging/flatpak/io.github.wolfeg.CosmicExtAppletDae.json](packaging/flatpak/io.github.wolfeg.CosmicExtAppletDae.json)
+- Flatpak / COSMIC Store manifest: [packaging/flatpak/io.github.wolfeg.CosmicExtAppletDae.json](packaging/flatpak/io.github.wolfeg.CosmicExtAppletDae.json) (COSMIC applets are published via [`pop-os/cosmic-flatpak`](https://github.com/pop-os/cosmic-flatpak))
   - For offline Flatpak builds, generate vendored cargo sources first:
     `flatpak-cargo-generator.py Cargo.lock -o packaging/flatpak/cargo-sources.json`
     and add `"cargo-sources.json"` to `sources` in the manifest.

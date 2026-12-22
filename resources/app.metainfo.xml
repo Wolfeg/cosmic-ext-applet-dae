@@ -42,6 +42,20 @@
     <keyword>ebpf</keyword>
     <keyword>network</keyword>
   </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Dashboard popup and panel speed indicator</caption>
+      <image type="source" width="567" height="1261">https://raw.githubusercontent.com/Wolfeg/cosmic-ext-applet-dae/main/resources/screenshots/dashboard.jpg</image>
+    </screenshot>
+    <screenshot>
+      <caption>Expanded policy group node switcher and active node panel indicator</caption>
+      <image type="source" width="568" height="1468">https://raw.githubusercontent.com/Wolfeg/cosmic-ext-applet-dae/main/resources/screenshots/groups.jpg</image>
+    </screenshot>
+    <screenshot>
+      <caption>Connection, panel behavior, and widget visibility settings</caption>
+      <image type="source" width="567" height="1138">https://raw.githubusercontent.com/Wolfeg/cosmic-ext-applet-dae/main/resources/screenshots/settings.jpg</image>
+    </screenshot>
+  </screenshots>
   <releases>
     <release version="0.1.0" date="2026-12-22">
       <description>
