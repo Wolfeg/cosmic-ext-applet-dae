@@ -536,10 +536,9 @@ fn providers_section(app: &AppModel) -> Element<'_, Message> {
         let mut row = widget::row::with_capacity(4)
             .push(
                 widget::text::caption(format!(
-                    "{} · {} {}",
+                    "{} · {}",
                     truncate_label(&p.name, 22),
-                    p.node_count,
-                    fl!("providers-nodes")
+                    fl!("providers-nodes", count = p.node_count)
                 ))
                 .width(Length::Fill),
             )

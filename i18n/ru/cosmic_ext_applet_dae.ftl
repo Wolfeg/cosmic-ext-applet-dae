@@ -42,7 +42,11 @@ outbounds-errors = ош.
 providers-title = Подписки
 providers-refresh-all = Обновить все
 providers-refresh = Обновить
-providers-nodes = нод
+providers-nodes = { $count ->
+    [one] { $count } нода
+    [few] { $count } ноды
+   *[other] { $count } нод
+}
 providers-empty = Подписки не настроены
 providers-ok = OK
 providers-stale = Устарела

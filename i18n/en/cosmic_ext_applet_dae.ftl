@@ -42,7 +42,10 @@ outbounds-errors = err
 providers-title = Subscriptions
 providers-refresh-all = Refresh all
 providers-refresh = Refresh
-providers-nodes = nodes
+providers-nodes = { $count ->
+    [one] { $count } node
+   *[other] { $count } nodes
+}
 providers-empty = No providers configured
 providers-ok = OK
 providers-stale = Stale
