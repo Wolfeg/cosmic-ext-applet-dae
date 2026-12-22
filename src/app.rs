@@ -24,7 +24,7 @@ const MAX_SPARKLINE_POINTS: usize = 60;
 const MAX_NOTICES: usize = 25;
 const POPUP_WIDTH: f32 = 360.0;
 const POPUP_MIN_HEIGHT: f32 = 180.0;
-const POPUP_MAX_HEIGHT: f32 = 720.0;
+const POPUP_MAX_HEIGHT: f32 = 1000.0;
 const ANIM_STEPS_PER_REV: u16 = 30;
 const ANIM_TICK_MS: u64 = 33;
 
