@@ -1,0 +1,40 @@
+[package]
+name = "cosmic-ext-applet-dae"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Native COSMIC panel applet for monitoring and controlling dae via the daeuniverse/native v1 API"
+repository = "https://github.com/wolfeg/cosmic-ext-applet-dae"
+authors = ["wolfeg"]
+
+[build-dependencies]
+xdgen = "0.1"
+
+[dependencies]
+futures = "0.3"
+i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10"
+open = "5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
+rust-embed = "8.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+rev = "19129b617c6ba18f88aaab2e7d0ab883d2d9e01f"
+features = [
+    "applet",
+    "applet-token",
+    "dbus-config",
+    "multi-window",
+    "tokio",
+    "wayland",
+    "winit",
+]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util", "macros", "rt-multi-thread"] }

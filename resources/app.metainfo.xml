@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.wolfeg.CosmicExtAppletDae</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>dae Monitor</name>
+  <summary>Native COSMIC panel applet for monitoring and controlling dae</summary>
+  <description>
+    <p>
+      Native COSMIC panel applet for monitoring and controlling dae (2.1+) and compatible engines
+      over the daeuniverse/native v1 HTTP API.
+    </p>
+  </description>
+  <icon type="stock">io.github.wolfeg.CosmicExtAppletDae</icon>
+  <url type="homepage">https://github.com/wolfeg/cosmic-ext-applet-dae</url>
+  <url type="vcs-browser">https://github.com/wolfeg/cosmic-ext-applet-dae</url>
+  <url type="bugtracker">https://github.com/wolfeg/cosmic-ext-applet-dae/issues</url>
+  <launchable type="desktop-id">io.github.wolfeg.CosmicExtAppletDae.desktop</launchable>
+  <provides>
+    <id>com.system76.CosmicApplet</id>
+    <binary>cosmic-ext-applet-dae</binary>
+  </provides>
+  <developer id="io.github.wolfeg">
+    <name>wolfeg</name>
+  </developer>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <categories>
+    <category>COSMIC</category>
+    <category>Network</category>
+  </categories>
+  <keywords>
+    <keyword>COSMIC</keyword>
+    <keyword>dae</keyword>
+    <keyword>proxy</keyword>
+    <keyword>ebpf</keyword>
+    <keyword>network</keyword>
+  </keywords>
+  <releases>
+    <release version="0.1.0" date="2026-12-22">
+      <description>
+        <p>Initial MVP release.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+</component>

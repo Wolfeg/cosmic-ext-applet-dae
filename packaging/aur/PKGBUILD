@@ -1,0 +1,37 @@
+# Maintainer: wolfeg
+pkgname=cosmic-ext-applet-dae
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native COSMIC panel applet for monitoring and controlling dae'
+arch=('x86_64' 'aarch64')
+url='https://github.com/wolfeg/cosmic-ext-applet-dae'
+license=('GPL-3.0-only')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxkbcommon' 'wayland')
+makedepends=('cargo' 'git' 'just' 'pkgconf')
+optdepends=(
+  'dae: local transparent proxy engine with native API'
+  'vulkan-icd-loader: hardware GPU rendering'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+# Run `updpkgsums` after tagging a release before publishing to AUR.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  export CARGO_TARGET_DIR=target
+  just rootdir="$pkgdir" prefix="/usr" install
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
