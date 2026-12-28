@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::sync::LazyLock;
+
+use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Color, Length};
 use cosmic::widget::{self, icon};
 use cosmic::{Element, Theme, theme};
@@ -7,6 +10,8 @@ use cosmic::{Element, Theme, theme};
 use crate::app::{AppModel, EngineStatus, Message};
 use crate::config::PanelDisplayMode;
 use crate::format::{format_latency, format_rate_compact, truncate_label};
+
+static AUTOSIZE_MAIN_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("autosize-main"));
 
 const SYMBOLIC_SVG: &[u8] = include_bytes!(
     "../../resources/icons/hicolor/scalable/status/io.github.wolfeg.CosmicExtAppletDae-symbolic.svg"
@@ -71,7 +76,7 @@ pub fn view(app: &AppModel) -> Element<'_, Message> {
         let suggested = app.core.applet.suggested_size(true);
         let (pad_major, pad_minor) = app.core.applet.suggested_padding(true);
         let height = f32::from(suggested.1 + 2 * pad_minor);
-        let mut label = app.core.applet.text(text);
+        let mut label = app.core.applet.text(text).wrapping(Wrapping::None);
         if app.config.panel_mode == PanelDisplayMode::Speed {
             label = label.font(cosmic::font::mono());
         }
@@ -97,5 +102,5 @@ pub fn view(app: &AppModel) -> Element<'_, Message> {
             .into()
     };
 
-    app.core.applet.autosize_window(btn).into()
+    widget::autosize::autosize(btn, AUTOSIZE_MAIN_ID.clone()).into()
 }
