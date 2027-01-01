@@ -13,10 +13,11 @@ use futures::SinkExt;
 use crate::api::client::{ApiError, DaeClient};
 use crate::api::sse::stream_warn_logs;
 use crate::api::types::{
-    CapabilitiesResponse, GroupDetail, GroupSummary, NodeItem, NoticeItem, OutboundStats,
-    ProviderItem, RuntimeMemoryResponse, RuntimeResponse, VersionResponse, best_node_latency_ms,
+    CapabilitiesResponse, GroupDetail, GroupSummary, NodeHealthStatus, NodeItem, NoticeItem,
+    OutboundStats, ProviderItem, RuntimeMemoryResponse, RuntimeResponse, VersionResponse,
+    best_node_latency_ms, classify_node_health,
 };
-use crate::config::{Config, PanelDisplayMode, validate_http_url};
+use crate::config::{Config, PanelDisplayMode, PanelLayout, validate_http_url};
 use crate::fl;
 use crate::widgets;
 
@@ -171,6 +172,9 @@ pub enum Message {
     DraftWebUiUrl(String),
     DraftPollInterval(u64),
     DraftPanelMode(PanelDisplayMode),
+    DraftPanelLayout(PanelLayout),
+    TogglePanelFlagOnly(bool),
+    TogglePanelShowLatency(bool),
     SelectPanelGroup(String),
     ToggleWidget(WidgetKind, bool),
     TestConnection,
@@ -191,6 +195,13 @@ impl fmt::Debug for Message {
             _ => f.write_str("Message(..)"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PanelNodeSummary<'a> {
+    pub name: &'a str,
+    pub latency_ms: Option<f64>,
+    pub health: NodeHealthStatus,
 }
 
 #[must_use]
@@ -310,7 +321,10 @@ impl AppModel {
     }
 
     #[must_use]
-    pub fn active_panel_node_summary(&self) -> Option<(String, Option<f64>)> {
+    pub fn active_panel_node_summary(&self) -> Option<PanelNodeSummary<'_>> {
+        if self.telemetry.connected != Some(true) {
+            return None;
+        }
         let t = &self.telemetry;
         let group = if self.config.selected_group_id.is_empty() {
             t.groups.first()
@@ -326,7 +340,11 @@ impl AppModel {
             .and_then(GroupDetail::active_leaf_id)
             .or_else(|| group.active_member_id())?;
         let node = t.nodes.iter().find(|n| n.id == active_id)?;
-        Some((node.name.clone(), best_node_latency_ms(&node.health)))
+        Some(PanelNodeSummary {
+            name: &node.name,
+            latency_ms: best_node_latency_ms(&node.health),
+            health: classify_node_health(&node.health),
+        })
     }
 
     fn persist_config(&self) {
@@ -929,6 +947,18 @@ impl cosmic::Application for AppModel {
                 if v == PanelDisplayMode::ActiveNode {
                     return self.task_poll_details();
                 }
+            }
+            Message::DraftPanelLayout(v) => {
+                self.config.panel_layout = v;
+                self.persist_config();
+            }
+            Message::TogglePanelFlagOnly(v) => {
+                self.config.panel_flag_only = v;
+                self.persist_config();
+            }
+            Message::TogglePanelShowLatency(v) => {
+                self.config.panel_show_latency = v;
+                self.persist_config();
             }
             Message::SelectPanelGroup(gid) => {
                 self.config.selected_group_id = gid;

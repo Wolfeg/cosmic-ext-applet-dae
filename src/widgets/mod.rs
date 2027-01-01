@@ -61,6 +61,16 @@ pub fn accent_style(t: &Theme) -> cosmic::iced::widget::text::Style {
     }
 }
 
+#[must_use]
+pub fn latency_style(ms: Option<f64>) -> TextStyleFn {
+    match ms {
+        Some(v) if v < 250.0 => ok_style,
+        Some(v) if v < 700.0 => warn_style,
+        Some(_) => err_style,
+        None => muted_style,
+    }
+}
+
 pub fn section_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(content)
         .padding([8, 10])

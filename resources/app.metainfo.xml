@@ -57,6 +57,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.2" date="2027-01-02">
+      <description>
+        <p>Add panel layout options (2-line stacked and 1-line), optional flag-only node display, latency toggle, and proper panel width clamping with single-line ellipsis.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-28">
       <description>
         <p>Fix horizontal panel label width clamping and line wrapping on narrow monitors.</p>

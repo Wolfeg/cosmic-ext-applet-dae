@@ -5,7 +5,7 @@ use cosmic::widget::{self, button};
 use cosmic::Element;
 
 use crate::app::{AppModel, Message, WidgetKind};
-use crate::config::{Config, PanelDisplayMode, is_insecure_remote_token};
+use crate::config::{Config, PanelDisplayMode, PanelLayout, is_insecure_remote_token};
 use crate::fl;
 use crate::format::truncate_label;
 use crate::widgets::{caption_muted, caption_styled, err_style, ok_style, pill_button, section_card, warn_style};
@@ -112,7 +112,7 @@ pub fn view(app: &AppModel) -> Element<'_, Message> {
         },
     );
 
-    let mut behavior = widget::column::with_capacity(7)
+    let mut behavior = widget::column::with_capacity(11)
         .push(caption_muted(fl!("settings-behavior")))
         .push(widget::text::caption(fl!("settings-poll-interval")))
         .push(poll_row)
@@ -120,25 +120,71 @@ pub fn view(app: &AppModel) -> Element<'_, Message> {
         .push(mode_row)
         .spacing(4);
 
-    if !app.telemetry.groups.is_empty() {
-        let mut group_btns = Vec::with_capacity(app.telemetry.groups.len() + 1);
-        group_btns.push(pill_button(
-            fl!("settings-panel-group-auto"),
-            app.config.selected_group_id.is_empty(),
-            [2, 6],
-            Message::SelectPanelGroup(String::new()),
-        ));
-        for g in &app.telemetry.groups {
-            group_btns.push(pill_button(
-                truncate_label(&g.name, 20),
-                app.config.selected_group_id == g.id,
-                [2, 6],
-                Message::SelectPanelGroup(g.id.clone()),
-            ));
-        }
+    if app.config.panel_mode != PanelDisplayMode::IconOnly {
+        let layout_row = PanelLayout::ALL.into_iter().fold(
+            widget::row::with_capacity(PanelLayout::ALL.len()).spacing(4),
+            |row, layout| {
+                let label = match layout {
+                    PanelLayout::Stacked => fl!("panel-layout-stacked"),
+                    PanelLayout::OneLine => fl!("panel-layout-oneline"),
+                };
+                row.push(pill_button(
+                    label,
+                    app.config.panel_layout == layout,
+                    [2, 8],
+                    Message::DraftPanelLayout(layout),
+                ))
+            },
+        );
         behavior = behavior
-            .push(widget::text::caption(fl!("settings-panel-group")))
-            .push(widget::flex_row(group_btns).spacing(4));
+            .push(widget::text::caption(fl!("settings-panel-layout")))
+            .push(layout_row);
+    }
+
+    if app.config.panel_mode == PanelDisplayMode::ActiveNode {
+        if !app.telemetry.groups.is_empty() {
+            let mut group_btns = Vec::with_capacity(app.telemetry.groups.len() + 1);
+            group_btns.push(pill_button(
+                fl!("settings-panel-group-auto"),
+                app.config.selected_group_id.is_empty(),
+                [2, 6],
+                Message::SelectPanelGroup(String::new()),
+            ));
+            for g in &app.telemetry.groups {
+                group_btns.push(pill_button(
+                    truncate_label(&g.name, 20),
+                    app.config.selected_group_id == g.id,
+                    [2, 6],
+                    Message::SelectPanelGroup(g.id.clone()),
+                ));
+            }
+            behavior = behavior
+                .push(widget::text::caption(fl!("settings-panel-group")))
+                .push(widget::flex_row(group_btns).spacing(4));
+        }
+
+        behavior = behavior
+            .push(
+                widget::row::with_capacity(2)
+                    .push(widget::text::caption(fl!("settings-panel-flag-only")).width(Length::Fill))
+                    .push(
+                        widget::toggler(app.config.panel_flag_only)
+                            .on_toggle(Message::TogglePanelFlagOnly),
+                    )
+                    .align_y(Alignment::Center),
+            )
+            .push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::text::caption(fl!("settings-panel-show-latency"))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        widget::toggler(app.config.panel_show_latency)
+                            .on_toggle(Message::TogglePanelShowLatency),
+                    )
+                    .align_y(Alignment::Center),
+            );
     }
 
     let toggles = [

@@ -107,6 +107,21 @@ pub fn format_latency(ms: Option<f64>) -> String {
     }
 }
 
+/// Formats latency compactly for the panel (e.g. `42 ms`, `1.2 s`, or `—`).
+#[must_use]
+pub fn format_latency_compact(ms: Option<f64>) -> String {
+    match ms {
+        Some(v) if v.is_finite() && v >= 0.0 => {
+            if v < 999.5 {
+                format!("{v:.0} ms")
+            } else {
+                format!("{:.1} s", v / 1000.0)
+            }
+        }
+        _ => "—".to_string(),
+    }
+}
+
 /// Extracts up to 8 characters of time from an RFC3339 timestamp without byte-slicing.
 #[must_use]
 pub fn format_time_short(ts: &str) -> String {
@@ -190,6 +205,27 @@ fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
+/// Extracts the first Unicode country flag emoji (two consecutive Regional Indicator symbols),
+/// if present anywhere in `s`.
+#[must_use]
+pub fn extract_flag(s: &str) -> Option<String> {
+    let mut prev: Option<char> = None;
+    for c in s.chars() {
+        if is_regional_indicator(c) {
+            if let Some(first) = prev {
+                let mut flag = String::with_capacity(8);
+                flag.push(first);
+                flag.push(c);
+                return Some(flag);
+            }
+            prev = Some(c);
+        } else {
+            prev = None;
+        }
+    }
+    None
+}
+
 /// Safely truncates a UTF-8 label (including emoji/CJK/Cyrillic) to `max_chars` scalar values
 /// without splitting Regional Indicator flag pairs or leaving trailing spaces before `…`.
 #[must_use]
@@ -269,6 +305,14 @@ mod tests {
     fn latency_time_and_truncate() {
         assert_eq!(format_latency(Some(332.18)), "332 ms");
         assert_eq!(format_latency(None), "—");
+        assert_eq!(format_latency_compact(Some(42.3)), "42 ms");
+        assert_eq!(format_latency_compact(Some(999.6)), "1.0 s");
+        assert_eq!(format_latency_compact(Some(1460.0)), "1.5 s");
+        assert_eq!(format_latency_compact(None), "—");
+        assert_eq!(extract_flag("🇵🇱 DISP Hy2").as_deref(), Some("🇵🇱"));
+        assert_eq!(extract_flag("DISP hysteria 🇵🇱-wolfeg").as_deref(), Some("🇵🇱"));
+        assert_eq!(extract_flag("Frankfurt-01"), None);
+        assert_eq!(extract_flag("\u{1F1F5}abc"), None);
         assert_eq!(format_time_short("2026-12-22T17:53:23.694Z"), "17:53:23");
         assert_eq!(format_time_short("2026-12-22T12:34Z"), "12:34");
         assert_eq!(format_time_short("2026-12-22TМосква"), "Москва");

@@ -23,6 +23,17 @@ impl PanelDisplayMode {
     pub const ALL: [Self; 3] = [Self::Speed, Self::ActiveNode, Self::IconOnly];
 }
 
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PanelLayout {
+    #[default]
+    Stacked,
+    OneLine,
+}
+
+impl PanelLayout {
+    pub const ALL: [Self; 2] = [Self::Stacked, Self::OneLine];
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, CosmicConfigEntry, Eq, PartialEq)]
 #[version = 1]
@@ -32,6 +43,9 @@ pub struct Config {
     pub web_ui_url: String,
     pub poll_interval_secs: u64,
     pub panel_mode: PanelDisplayMode,
+    pub panel_layout: PanelLayout,
+    pub panel_flag_only: bool,
+    pub panel_show_latency: bool,
     pub selected_group_id: String,
     pub show_traffic: bool,
     pub show_resources: bool,
@@ -55,6 +69,9 @@ impl fmt::Debug for Config {
             .field("web_ui_url", &self.web_ui_url)
             .field("poll_interval_secs", &self.poll_interval_secs)
             .field("panel_mode", &self.panel_mode)
+            .field("panel_layout", &self.panel_layout)
+            .field("panel_flag_only", &self.panel_flag_only)
+            .field("panel_show_latency", &self.panel_show_latency)
             .field("selected_group_id", &self.selected_group_id)
             .field("show_traffic", &self.show_traffic)
             .field("show_resources", &self.show_resources)
@@ -75,6 +92,9 @@ impl Default for Config {
             web_ui_url: String::new(),
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             panel_mode: PanelDisplayMode::Speed,
+            panel_layout: PanelLayout::Stacked,
+            panel_flag_only: false,
+            panel_show_latency: true,
             selected_group_id: String::new(),
             show_traffic: true,
             show_resources: true,
@@ -210,6 +230,11 @@ mod tests {
             let decoded: PanelDisplayMode =
                 serde_json::from_str(&encoded).expect("deserialize mode");
             assert_eq!(decoded, mode);
+        }
+        for layout in PanelLayout::ALL {
+            let encoded = serde_json::to_string(&layout).expect("serialize layout");
+            let decoded: PanelLayout = serde_json::from_str(&encoded).expect("deserialize layout");
+            assert_eq!(decoded, layout);
         }
     }
 

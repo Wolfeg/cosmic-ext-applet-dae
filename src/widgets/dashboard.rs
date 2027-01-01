@@ -18,8 +18,8 @@ use crate::format::{
 };
 use crate::widgets::sparkline::{Sparkline, SparklineRole};
 use crate::widgets::{
-    TextStyleFn, accent_style, caption_muted, caption_styled, err_style, muted_style, ok_style,
-    section_card, to_color, warn_style,
+    TextStyleFn, accent_style, caption_muted, caption_styled, err_style, latency_style,
+    muted_style, ok_style, section_card, to_color, warn_style,
 };
 
 fn status_dot_style(status: EngineStatus) -> TextStyleFn {
@@ -29,15 +29,6 @@ fn status_dot_style(status: EngineStatus) -> TextStyleFn {
         EngineStatus::Suspended | EngineStatus::Degraded => warn_style,
         EngineStatus::Offline | EngineStatus::Stopped => err_style,
         EngineStatus::Connecting => muted_style,
-    }
-}
-
-fn latency_style(ms: Option<f64>) -> TextStyleFn {
-    match ms {
-        Some(v) if v < 250.0 => ok_style,
-        Some(v) if v < 700.0 => warn_style,
-        Some(_) => err_style,
-        None => muted_style,
     }
 }
 
